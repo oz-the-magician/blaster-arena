@@ -12,6 +12,61 @@ const SFX = [
 // background tracks: only the one an arena uses is decoded (a decoded 2-minute track takes ~40 MB)
 export const MUSIC_TRACKS = ["music-drive", "music-funk"];
 const LIMITS = { player: 8, enemy: 4, impact: 5, loop: 6 };
+// synth cues: layers of an oscillator (osc) or filtered noise; f = [start, end] Hz, at/dur in seconds
+const TONES = {
+  hit: [{ osc: "square", f: [2700, 1900], dur: 0.035, vol: 0.07, cut: 6000 }],
+  kill: [
+    { osc: "sine", f: [1320], dur: 0.16, vol: 0.2 },
+    { osc: "sine", f: [1980], at: 0.06, dur: 0.22, vol: 0.15 },
+    { osc: "square", f: [3300, 2400], dur: 0.03, vol: 0.05, cut: 7000 },
+  ],
+  fuseArm: [
+    { osc: "square", f: [700, 1500], dur: 0.12, vol: 0.13, cut: 5000 },
+    { osc: "square", f: [1500], at: 0.15, dur: 0.05, vol: 0.12, cut: 5000 },
+  ],
+  fuse: [{ osc: "square", f: [1750, 1550], dur: 0.045, vol: 0.12, cut: 5000 }],
+  mineArm: [
+    { noise: true, filter: "bandpass", f: [3200], q: 2, dur: 0.03, vol: 0.5 },
+    { osc: "square", f: [1900], at: 0.05, dur: 0.06, vol: 0.12, cut: 5000 },
+    { osc: "square", f: [2300], at: 0.2, dur: 0.06, vol: 0.12, cut: 5000 },
+  ],
+  whistle: [
+    { osc: "sine", f: [2300, 480], dur: 1.25, vol: 0.13, swell: true },
+    { noise: true, filter: "bandpass", f: [2600, 700], q: 4, dur: 1.25, vol: 0.12, swell: true },
+  ],
+  crack: [
+    { noise: true, filter: "bandpass", f: [1500, 500], q: 1.3, dur: 0.15, vol: 0.55 },
+    { osc: "triangle", f: [170, 70], dur: 0.12, vol: 0.25 },
+  ],
+  crumble: [
+    { noise: true, filter: "lowpass", f: [2200, 160], q: 0.7, dur: 0.95, vol: 0.75 },
+    { osc: "sine", f: [110, 36], dur: 0.55, vol: 0.5 },
+    { noise: true, filter: "bandpass", f: [900, 260], q: 1.5, at: 0.18, dur: 0.6, vol: 0.35 },
+  ],
+  capture: [{ osc: "triangle", f: [660], dur: 0.08, vol: 0.11 }],
+  captured: [
+    { osc: "triangle", f: [523], dur: 0.2, vol: 0.15 },
+    { osc: "triangle", f: [659], at: 0.08, dur: 0.2, vol: 0.15 },
+    { osc: "triangle", f: [784], at: 0.16, dur: 0.22, vol: 0.15 },
+    { osc: "triangle", f: [1047], at: 0.24, dur: 0.45, vol: 0.17 },
+  ],
+  core: [
+    { osc: "triangle", f: [880, 1760], dur: 0.14, vol: 0.17 },
+    { osc: "sine", f: [1760], at: 0.1, dur: 0.25, vol: 0.1 },
+  ],
+  task: [
+    { osc: "sawtooth", f: [220, 330], dur: 0.32, vol: 0.09, cut: 1400 },
+    { osc: "sawtooth", f: [330, 440], at: 0.3, dur: 0.45, vol: 0.09, cut: 1600 },
+  ],
+  dark: [
+    { osc: "sawtooth", f: [120, 38], dur: 1.8, vol: 0.16, cut: 700 },
+    { noise: true, filter: "lowpass", f: [700, 70], q: 0.7, dur: 1.8, vol: 0.3 },
+  ],
+  light: [
+    { osc: "sine", f: [262, 784], dur: 0.9, vol: 0.12, swell: true },
+    { osc: "triangle", f: [523, 1047], at: 0.2, dur: 0.8, vol: 0.06, swell: true },
+  ],
+};
 const NEAR = 6, FAR = 75; // metres: full volume within NEAR, silent beyond FAR
 
 export function createAudio() {
@@ -243,5 +298,78 @@ export function createAudio() {
   }
   // slow motion: every new sound plays slower and lower
   function setTimeScale(k) { timeScale = k; }
-  return { unlock, resume, setTimeScale, play, setListener, duck, loop, setMusic, setVolumes, get ready() { return !!ctx && buffers.size > 0; }, get loaded() { return buffers.size; }, names: SFX };
+  // Synth cues for game events that have no sample (hit ticks, fuses, mortar whistle, walls, tasks):
+  // built from oscillators and a noise burst, placed in the world like the samples (distance, pan, muffling).
+  let noise = null, tonesAlive = 0;
+  function noiseBuffer() {
+    if (noise) return noise;
+    noise = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const d = noise.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    return noise;
+  }
+  function tone(name, { position = null, volume = 1, rate = 1 } = {}) {
+    const recipe = TONES[name];
+    if (!ctx || ctx.state === "closed" || !recipe || tonesAlive > 14) return false;
+    const s = shape(position);
+    if (s.gain * volume < 0.02) return false;
+    const now = ctx.currentTime, k = rate * timeScale,
+      out = ctx.createGain(), muffle = ctx.createBiquadFilter(), panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    out.gain.value = volume * s.gain;
+    muffle.type = "lowpass";
+    muffle.frequency.value = s.cutoff;
+    out.connect(muffle);
+    if (panner) {
+      panner.pan.value = s.pan;
+      muffle.connect(panner).connect(duckGain);
+    } else muffle.connect(duckGain);
+    let end = 0;
+    for (const L of recipe) {
+      const at = now + (L.at || 0) / timeScale, dur = L.dur / timeScale, env = ctx.createGain();
+      end = Math.max(end, (L.at || 0) / timeScale + dur);
+      let src, freq;
+      if (L.noise) {
+        src = ctx.createBufferSource();
+        src.buffer = noiseBuffer();
+        src.loop = true;
+        const f = ctx.createBiquadFilter();
+        f.type = L.filter || "bandpass";
+        f.Q.value = L.q ?? 1;
+        freq = f.frequency;
+        src.connect(f).connect(env);
+      } else {
+        src = ctx.createOscillator();
+        src.type = L.osc;
+        freq = src.frequency;
+        if (L.cut) {
+          const f = ctx.createBiquadFilter();
+          f.type = "lowpass";
+          f.frequency.value = L.cut;
+          src.connect(f).connect(env);
+        } else src.connect(env);
+      }
+      const [f0, f1 = f0] = L.f;
+      freq.setValueAtTime(f0 * k, at);
+      if (f1 !== f0) freq.exponentialRampToValueAtTime(Math.max(20, f1 * k), at + dur);
+      const g = env.gain;
+      g.setValueAtTime(0.0001, at);
+      if (L.swell) {
+        g.linearRampToValueAtTime(L.vol, at + dur * 0.75);
+        g.linearRampToValueAtTime(0.0001, at + dur);
+      } else {
+        g.linearRampToValueAtTime(L.vol, at + Math.min(0.006, dur * 0.2));
+        g.exponentialRampToValueAtTime(0.0001, at + dur);
+      }
+      env.connect(out);
+      src.start(at);
+      src.stop(at + dur + 0.02);
+    }
+    tonesAlive++;
+    setTimeout(() => {
+      tonesAlive--;
+      try { out.disconnect(); } catch {}
+    }, (end + 0.1) * 1000);
+    return true;
+  }
+  return { unlock, resume, setTimeScale, play, tone, setListener, duck, loop, setMusic, setVolumes, get ready() { return !!ctx && buffers.size > 0; }, get loaded() { return buffers.size; }, names: SFX };
 }

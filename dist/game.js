@@ -36,6 +36,7 @@ import { weapons, SPEED_SCALE } from "./weapons.js";
 import * as T from "three";
 import { GLTFLoader } from "./vendor/GLTFLoader.js";
 import { clone } from "./vendor/SkeletonUtils.js";
+import { connectRoom, newRoomCode } from "./net.js";
 const arenaParameters = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
 // ?map=custom: the arena comes from a loaded map JSON (stored in localStorage by «Загрузить карту»)
 let customMapError = null;
@@ -175,6 +176,26 @@ const spawnPoints = generatedPlan
       [4, -20],
     ];
 const people = ["male", "female"].flatMap((g) => "abcdef".split("").map((l) => "character-" + g + "-" + l));
+// co-op state (see the CO-OP block further down)
+const COOP = {
+  room: arenaParameters?.get("room") || null,
+  guest: arenaParameters?.get("join") === "1",
+  transport: arenaParameters?.get("net") === "local" ? "local" : "p2p",
+  net: null,
+  mates: new Map(), // peerId → { c, target, ry, anim, hp, host, label }
+  remote: new Map(), // guest: netId → bot
+  killed: new Set(), // guest: netIds it has already killed itself
+  nextId: 1,
+  sendTimer: 0,
+  snapTimer: 0,
+  metaTimer: 0,
+  hostSeen: false,
+  key: people[0],
+};
+const netGuest = () => !!(COOP.room && COOP.guest);
+const netHost = () => !!(COOP.room && !COOP.guest);
+if (netGuest()) COOP.key = people[1 + Math.floor(Math.random() * (people.length - 1))];
+const r2 = (v) => Math.round(v * 100) / 100;
 const WORLD_LIMIT = ARENA_LIMIT - 1.3,
   navStep = 2,
   navMin = -ARENA_LIMIT + 2,
@@ -310,6 +331,16 @@ function hitSound(position, player = false) {
   lastHitSound = now;
   sfx.play("hit", { position, group: "impact", volume: player ? 1 : 0.7, rate: player ? 0.82 : 1.05 });
 }
+// hit / kill marker at the crosshair, with a tick (throttled: shotgun pellets give one tick)
+let lastTick = 0,
+  killMarkTime = 0;
+function markHit() {
+  hitTime = 0.16;
+  const now = performance.now();
+  if (now - lastTick > 55) (lastTick = now), sfx.tone?.("hit");
+}
+// synth cue in the world (see TONES in engine/audio.js)
+const cue = (name, position = null, opts = {}) => sfx.tone?.(name, { position, ...opts });
 function sound(f = 200, d = 0.07, type = "square", volume = 0.025) {
   if (!audio) return;
   const o = audio.createOscillator(),
@@ -751,6 +782,7 @@ function character(key, x, z, isBot = false, weaponIndex = 0) {
     mixer.clipAction(clip).play();
   }
   const c = {
+    key,
     isBot,
     group,
     root,
@@ -908,10 +940,20 @@ function hurtWall(w, dmg) {
   w.meshes.forEach((m, i) => m.material.color.copy(w.color[i]).multiplyScalar(k));
   w.home ||= w.obj.position.clone();
   w.shudder = 0.18;
+  wallCue("crack", w, 70);
+}
+// wall sounds are throttled: one blast cracks several sections at once
+const wallCueAt = {};
+function wallCue(name, w, gap) {
+  const now = performance.now();
+  if (now - (wallCueAt[name] || 0) < gap) return;
+  wallCueAt[name] = now;
+  cue(name, w.box.getCenter(new T.Vector3()));
 }
 function breakWall(w) {
   if (w.down) return;
   w.down = true;
+  wallCue("crumble", w, 140);
   scene.remove(w.obj);
   const i = obstacles.indexOf(w.box);
   if (i >= 0) obstacles.splice(i, 1);
@@ -2619,7 +2661,7 @@ function explode(crate) {
       b.stun = 0.4;
       if (b.hp <= 0) kill(b, "barrel");
     }
-  if (player.group.position.distanceTo(p) < 4.5 && blastSees(player.group.position)) damagePlayer(20);
+  if (player.group.position.distanceTo(p) < 4.5 && blastSees(player.group.position)) damagePlayer(20, p);
   for (const c of explosives) if (!c.dead && c !== crate && c.group.position.distanceTo(p) < 4.5) explode(c);
   updateHUD();
 }
@@ -2718,7 +2760,7 @@ function updatePowerDash() {
     impact(b.group.position.clone().add(new T.Vector3(0, 1, 0)), 0x80e8ff, 0.7);
     hits++;
     runStats.otherHits++;
-    hitTime = 0.16;
+    markHit();
     if (b.hp <= 0) kill(b, "dash");
   }
 }
@@ -2943,7 +2985,7 @@ function rocketExplosion(position, p) {
   }
   if (landed && !p.enemy) {
     hits++;
-    hitTime = 0.16;
+    markHit();
   }
   const playerBody = player.group.position.clone().add(new T.Vector3(0, 1.05, 0)),
     distance = playerBody.distanceTo(position);
@@ -2952,6 +2994,7 @@ function rocketExplosion(position, p) {
       Math.round(
         (p.enemy ? ENEMY_ROCKET_DAMAGE : SELF_ROCKET_DAMAGE) * (1 - (0.65 * distance) / w.blastRadius),
       ),
+      position,
     );
   for (const c of explosives)
     if (!c.dead && c.group.position.distanceTo(position) < w.blastRadius) {
@@ -2995,7 +3038,7 @@ function laserShot(origin, dir, index, enemy = false, opts = {}) {
     if (struck >= limit) break;
     if (t.player) {
       if (shooter) shooter.misses = 0;
-      damagePlayer(enemyDamage);
+      damagePlayer(enemyDamage, origin);
     }
     else if (t.bot && t.part === "shield" && !enemy) {
       shieldBlock(t.bot, origin.clone().addScaledVector(dir, t.d));
@@ -3009,7 +3052,7 @@ function laserShot(origin, dir, index, enemy = false, opts = {}) {
       hitSound(t.bot.group.position);
       t.bot.flash = 0.14;
       hits++;
-      hitTime = 0.16;
+      markHit();
       impact(origin.clone().addScaledVector(dir, t.d), w.color, w.beam === "pulse" ? 0.6 : 0.25);
       if (t.bot.hp <= 0) kill(t.bot);
     } else {
@@ -3090,8 +3133,9 @@ function updatePickup() {
     $("pickup").style.top = (-p.y * 0.5 + 0.5) * innerHeight + "px";
   }
 }
-function damagePlayer(amount) {
+function damagePlayer(amount, from = null) {
   if (immortal || !active || spawnShield > 0) return;
+  if (from) hurtFrom(from, amount);
   runStats.damage += Math.min(amount, hp);
   if (runStats.streak >= COMBO_MIN) comboBreak();
   runStats.streak = 0;
@@ -3109,6 +3153,57 @@ function damagePlayer(amount) {
   }
   updateHUD();
   if (hp <= 0) finish(false);
+}
+// ── damage direction: a red arc on a ring around the screen centre points at whoever hit you ──
+const hurtMarks = [],
+  HURT_LIFE = 1.4,
+  hurtLook = new T.Vector3(),
+  HURT_SVG =
+    '<svg viewBox="0 0 200 200"><path d="M65.5 14.7A92 92 0 0 1 134.5 14.7" class="a"/><path d="M85.4 17.3A84 84 0 0 1 114.6 17.3" class="b"/></svg>';
+function hurtFrom(from, amount) {
+  const me = player.group.position,
+    dx = from.x - me.x,
+    dz = from.z - me.z;
+  if (Math.hypot(dx, dz) < 0.8 || typeof document === "undefined" || !document.createElement || !$("hurtmarks")?.append) return; // right on top of you: the vignette says enough
+  const a = Math.atan2(dx, dz),
+    strength = Math.min(1, 0.5 + amount / 40),
+    old = hurtMarks.find((m) => Math.abs(Math.atan2(Math.sin(m.a - a), Math.cos(m.a - a))) < 0.35);
+  if (old) {
+    old.a = a;
+    old.from.copy(from);
+    old.life = HURT_LIFE;
+    old.strength = Math.max(old.strength, strength);
+    return;
+  }
+  if (hurtMarks.length >= 6) hurtMarks.shift().el.remove();
+  const el = document.createElement("div");
+  el.className = "hurtmark";
+  el.innerHTML = HURT_SVG;
+  $("hurtmarks").append(el);
+  hurtMarks.push({ a, from: from.clone(), life: HURT_LIFE, strength, el });
+}
+function updateHurtMarks(dt) {
+  if (!hurtMarks.length) return;
+  camera.getWorldDirection(hurtLook);
+  const len = Math.hypot(hurtLook.x, hurtLook.z) || 1,
+    fx = hurtLook.x / len,
+    fz = hurtLook.z / len,
+    me = player.group.position;
+  for (let i = hurtMarks.length - 1; i >= 0; i--) {
+    const m = hurtMarks[i];
+    m.life -= dt;
+    if (m.life <= 0 || !active) {
+      m.el.remove();
+      hurtMarks.splice(i, 1);
+      continue;
+    }
+    // screen up = where the camera looks on the ground, screen right = (-fz, fx)
+    const dx = m.from.x - me.x,
+      dz = m.from.z - me.z,
+      angle = Math.atan2(dx * -fz + dz * fx, dx * fx + dz * fz);
+    m.el.style.transform = "rotate(" + angle.toFixed(3) + "rad)";
+    m.el.style.opacity = (m.strength * Math.min(1, m.life / 0.5)).toFixed(3);
+  }
 }
 function toggleImmortality() {
   immortal = !immortal;
@@ -3368,7 +3463,7 @@ function updateProjectiles(dt) {
       if (t.player) {
         if (p.owner) p.owner.misses = 0;
         impact(point, 0xff5656, 0.3);
-        damagePlayer(p.damage);
+        damagePlayer(p.damage, p.owner?.group.position || origin.clone().addScaledVector(p.dir, -20));
         stopped = true;
         travel = t.d;
         break;
@@ -3388,7 +3483,7 @@ function updateProjectiles(dt) {
       if (b.giant) giantHit(b, t.part, dealt);
       hitSound(b.group.position);
       b.flash = 0.14;
-      hitTime = 0.16;
+      markHit();
       if (!p.counted) {
         hits++;
         p.counted = true;
@@ -3495,7 +3590,7 @@ function updateBlade(dt) {
       move(b, dir.x * 0.25, dir.z * 0.25); // light push, so the target stays on the blade
       hits++;
       runStats.otherHits++;
-      hitTime = 0.16;
+      markHit();
       struck = true;
       impact(b.group.position.clone().add(new T.Vector3(0, 1.05, 0)), w.color, 0.5);
       if (b.hp <= 0) kill(b);
@@ -3853,6 +3948,19 @@ resetRunStats();
 // cause: "gun" (the weapon in hand), "dash", "barrel", "moat"
 function kill(bot, cause = "gun") {
   if (bot.dead) return;
+  if (bot.remote) coopReportHit(bot);
+  if (bot.remote) COOP.killed.add(bot.netId);
+  if (cause === "remote") {
+    // a guest's kill on the host: no stats, no kill marker, no dash charge for the host
+    bot.dead = true;
+    if (bot.giant) giantDeath(bot);
+    if (bot.bomber) setTimeout(() => bomberBlast(bot), 0);
+    scene.remove(bot.group);
+    bot.mixer.stopAllAction();
+    deathBurst(bot);
+    updateHUD();
+    return;
+  }
   if (cause === "gun") {
     const cls = KIND_CLASS[weapons[gunIndex].kind];
     runStats.classKills[cls] = (runStats.classKills[cls] || 0) + 1;
@@ -3862,6 +3970,7 @@ function kill(bot, cause = "gun") {
   showCombo();
   if (bot.laserAim) (scene.remove(bot.laserAim.line), (bot.laserAim = null));
   bot.dead = true;
+  if (cause !== "moat") (killMarkTime = 0.34), cue("kill");
   if (bot.giant) giantDeath(bot);
   if (bot.bomber) setTimeout(() => bomberBlast(bot), 0); // shot down: it still goes off where it fell
   scene.remove(bot.group);
@@ -4345,6 +4454,30 @@ function hudTest() {
   hp = Math.round(playerMaxHp * 0.6);
   dashCooldown = 3;
   updateHUD();
+  if (arenaParameters.get("hudtest") === "end") {
+    // results preview: a made-up run ends at once
+    Object.assign(runStats, { shots: 210, otherHits: 6, bestStreak: 7, time: 412, damage: 164 });
+    kills = 37;
+    hits = 128;
+    wave = 3;
+    effectTaken.damage = 2;
+    return setTimeout(() => finish(false), 300);
+  }
+  // feedback preview: stand 3 m behind a targeted pad, hits from the left and from behind, a kill marker
+  const me = player.group.position,
+    pad = jumpPads.filter((q) => !q.disabled && q.target).sort((a, b) => Math.hypot(a.x - me.x, a.z - me.z) - Math.hypot(b.x - me.x, b.z - me.z))[0];
+  if (pad) {
+    const d = new T.Vector3(pad.target.x - pad.x, 0, pad.target.z - pad.z).normalize();
+    me.set(pad.x - d.x * 3, pad.top, pad.z - d.z * 3);
+    if (viewMode === "rear") viewYaw = Math.atan2(d.x, d.z);
+  }
+  setInterval(() => {
+    if (!active) return;
+    hurtFrom(me.clone().add(screenRight.clone().multiplyScalar(-10)), 30);
+    hurtFrom(me.clone().add(screenUp.clone().multiplyScalar(-10)), 15);
+    markHit();
+    killMarkTime = 0.34;
+  }, 700);
 }
 function testTriple(code) {
   const now = performance.now(),
@@ -4372,7 +4505,7 @@ function updateDarkness(dt) {
     if (DARK.timer <= 0) {
       DARK.time = 0.001;
       message("ТЬМА", 3);
-      sound(55, 0.6, "sawtooth", 0.05);
+      if (!cue("dark")) sound(55, 0.6, "sawtooth", 0.05);
     }
   }
   let target = 0;
@@ -4383,6 +4516,7 @@ function updateDarkness(dt) {
       DARK.time = 0;
       DARK.done = true;
       message("СВЕТ ВЕРНУЛСЯ", 2);
+      cue("light");
     }
   }
   // finish the event early if the run ends
@@ -4490,28 +4624,106 @@ function finish(win) {
   $("pickup").hidden = true;
   $("overlay").style.display = "flex";
   $("menutext").textContent = win ? "Арена очищена · все " + WAVE_COUNT + " волн пройдены" : "Бой окончен · волна " + wave + " из " + WAVE_COUNT;
-  showResults();
+  if (netHost()) COOP.net?.send("end", { win });
+  showResults(win);
   $("start").textContent = "СЫГРАТЬ ЕЩЁ";
   message(win ? "ПОБЕДА" : "ПОРАЖЕНИЕ", 10);
 }
 // End-of-run screen: rank, three numbers and the player in idle with the last weapon on a low round podium.
 const results = { renderer: null, scene: null, camera: null, hero: null, frame: 0, last: 0 };
-function runSummary() {
-  const s = runStats;
+const runClock = (t) => Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
+// score for records: kills, waves cleared, a win, the best combo; damage taken costs a little
+function runScore(win) {
+  const s = runStats,
+    cleared = win ? WAVE_COUNT : Math.max(0, wave - 1);
+  return Math.max(0, kills * 100 + cleared * 500 + (win ? 2000 : 0) + s.bestStreak * 50 - Math.round(s.damage));
+}
+function runSummary(win) {
+  const s = runStats,
+    gunHits = Math.max(0, hits - s.otherHits),
+    accuracy = s.shots ? Math.min(100, Math.round((gunHits / s.shots) * 100)) : 0;
   return {
     rank: makeRank({ ...s, feats: { ...s.feats, combo: s.bestStreak }, kills, hits }),
     stats: [
       ["ВРАГОВ УБИТО", kills],
+      ["ТОЧНОСТЬ", accuracy + "%"],
+      ["ЛУЧШЕЕ КОМБО", s.bestStreak > 1 ? "×" + s.bestStreak : "—"],
+      ["ВОЛНА", (win ? WAVE_COUNT : wave) + " / " + WAVE_COUNT],
       ["УРОНА ПОЛУЧЕНО", Math.round(s.damage)],
-      ["ВРЕМЯ", Math.floor(s.time / 60) + ":" + String(Math.floor(s.time % 60)).padStart(2, "0")],
+      ["ВРЕМЯ", runClock(s.time)],
     ],
+    score: runScore(win),
   };
 }
-function showResults() {
-  const summary = runSummary(),
-    screen = $("results");
+// ── records: per arena type and difficulty, in localStorage ──
+const RECORDS_KEY = "blaster-records";
+function loadRecords() {
+  try {
+    return JSON.parse(localStorage.getItem(RECORDS_KEY) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+function recordKey() {
+  const diff = Object.keys(DIFFICULTY).find((k) => DIFFICULTY[k] === difficulty) || "mama";
+  return (generatedPlan?.type || (generatedPlan ? "custom" : "classic")) + ":" + diff;
+}
+// stores the run, returns { best (before this run), isNew, rec }
+function saveRecord(summary, win) {
+  const all = loadRecords(),
+    key = recordKey(),
+    old = all[key] || null,
+    rec = { ...(old || {}) };
+  rec.score = Math.max(old?.score || 0, summary.score);
+  rec.kills = Math.max(old?.kills || 0, kills);
+  rec.combo = Math.max(old?.combo || 0, runStats.bestStreak);
+  rec.runs = (old?.runs || 0) + 1;
+  if (win) {
+    rec.wins = (old?.wins || 0) + 1;
+    if (!old?.bestTime || runStats.time < old.bestTime) rec.bestTime = Math.round(runStats.time);
+  }
+  if (summary.score > (old?.score || 0)) rec.seed = generatedPlan?.seed;
+  all[key] = rec;
+  try {
+    localStorage.setItem(RECORDS_KEY, JSON.stringify(all));
+  } catch {}
+  return { best: old, isNew: !!old && summary.score > (old.score || 0), first: !old, rec };
+}
+// the link that rebuilds this exact arena
+function arenaLink(clean = true) {
+  const url = new URL(location.href);
+  if (clean) for (const k of ["autostart", "hudtest", "overview"]) url.searchParams.delete(k);
+  if (generatedPlan?.seed && !generatedPlan.mapName) {
+    url.searchParams.set("seed", generatedPlan.seed);
+    if (generatedPlan.type) url.searchParams.set("type", generatedPlan.type);
+  }
+  return url;
+}
+function showResults(win = false) {
+  const summary = runSummary(win),
+    screen = $("results"),
+    record = saveRecord(summary, win);
   $("results-rank").textContent = summary.rank;
   $("results-stats").innerHTML = summary.stats.map(([k, v]) => "<span>" + k + "<b>" + v + "</b></span>").join("");
+  // score line: new record / best so far for this arena and difficulty
+  const r = record.rec,
+    tail = [r.wins ? "побед " + r.wins + " из " + r.runs : "забегов " + r.runs, r.bestTime ? "лучшее время " + runClock(r.bestTime) : ""].filter(Boolean).join(" · ");
+  $("results-score").innerHTML =
+    "<span>ОЧКИ<b>" + summary.score.toLocaleString("ru-RU") + "</b></span>" +
+    (record.isNew
+      ? '<em class="new">НОВЫЙ РЕКОРД!</em>'
+      : record.first
+        ? '<em class="new">ПЕРВЫЙ РЕКОРД</em>'
+        : "<em>РЕКОРД " + (record.best.score || 0).toLocaleString("ru-RU") + "</em>") +
+    "<small>" + (generatedPlan?.typeName || "Арена") + " · " + difficulty.name.toLowerCase() + (tail ? " · " + tail : "") + "</small>";
+  // cards taken this run
+  const cards = Object.entries(effectTaken).filter(([k, n]) => n > 0 && UPGRADE_EFFECTS[k]);
+  $("results-cards").innerHTML = cards
+    .map(([k, n]) => '<i class="' + (UPGRADE_EFFECTS[k].legend ? "legend" : "") + '">' + UPGRADE_EFFECTS[k].word + (n > 1 ? " ×" + n : "") + "</i>")
+    .join("");
+  $("results-again").hidden = !generatedPlan?.seed || !!generatedPlan.mapName;
+  $("results-link").hidden = $("results-again").hidden;
+  $("results-link").textContent = "ССЫЛКА НА АРЕНУ";
   screen.hidden = false;
   try {
     buildPodium();
@@ -4777,6 +4989,7 @@ function start() {
     if (generatedPlan?.warnings?.length) message("Карта: " + generatedPlan.warnings.slice(0, 2).join(", "), 5);
     clearOrbs();
     kills = hits = wave = 0;
+    if (netGuest()) coopResetGuest(); // the bots array was just cleared: rebuild the host's bots from the next snapshot
     reloading = cooldown = waveDelay = 0;
     vy = 0;
     grounded = true;
@@ -4787,8 +5000,10 @@ function start() {
     dashTime = dashCooldown = shake = dashCharges = 0;
     ended = false;
     started = true;
-    placeTraps();
-    nextWave();
+    if (!netGuest()) {
+      placeTraps();
+      nextWave();
+    }
     setTimeout(hudTest, 50);
   }
   active = true;
@@ -4821,6 +5036,35 @@ function pause() {
   $("start").textContent = "ПРОДОЛЖИТЬ БОЙ";
 }
 $("results-close").onclick = closeResults;
+// same arena again (same seed), or copy its link to share
+$("results-again").onclick = () => {
+  const url = arenaLink();
+  url.searchParams.set("autostart", "1");
+  location.assign(url.href);
+};
+$("results-link").onclick = async () => {
+  const href = arenaLink().href;
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(href);
+    ok = true;
+  } catch {}
+  if (!ok) {
+    const t = document.createElement("textarea");
+    t.value = href;
+    document.body.append(t);
+    t.select();
+    try {
+      ok = document.execCommand("copy");
+    } catch {}
+    t.remove();
+  }
+  $("results-link").textContent = ok ? "ССЫЛКА СКОПИРОВАНА ✓" : href;
+};
+// the address bar always holds the arena's seed and type, so it can be copied or reloaded as is
+try {
+  if (generatedPlan?.seed && !generatedPlan.mapName && !arenaParameters?.get("seed")) history.replaceState(null, "", arenaLink(false).href);
+} catch {}
 // iOS: an interrupted or suspended audio context is resumed by the next touch, click or key,
 // and when the page becomes visible again
 if (typeof window !== "undefined" && window.addEventListener) {
@@ -4841,6 +5085,31 @@ function queueArena(url) {
     z.innerHTML = '<option value="">Выберется после загрузки</option>';
     z.disabled = true;
   }
+}
+// co-op menu: create a room (reloads this arena as host) / copy the invitation
+$("coopbtn").onclick = () => {
+  if (!COOP.room) {
+    const url = arenaLink();
+    url.searchParams.set("room", newRoomCode());
+    if (arenaParameters?.get("net") === "local") url.searchParams.set("net", "local");
+    location.assign(url.href);
+    return;
+  }
+  $("coopinfo").hidden = false;
+};
+$("coopcopy").onclick = async () => {
+  const href = coopInviteLink();
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(href);
+    ok = true;
+  } catch {}
+  $("coopcopy").textContent = ok ? "ПРИГЛАШЕНИЕ СКОПИРОВАНО ✓" : href;
+};
+if (COOP.room && typeof document !== "undefined" && $("coopinfo")?.hidden !== undefined) {
+  $("coopinfo").hidden = false;
+  $("coopbtn").hidden = true;
+  $("coopcopy").hidden = netGuest();
 }
 $("start").onclick = () => {
   if (TOUCH) preferLandscape();
@@ -5779,7 +6048,7 @@ function giantLand(g) {
   const me = player.group.position,
     d = Math.hypot(me.x - p.x, me.z - p.z);
   if (d < radius && grounded && Math.abs(me.y - p.y) < 2.5) {
-    damagePlayer(Math.round(10 + GIANT.waveDamage * (1 - d / radius)));
+    damagePlayer(Math.round(10 + GIANT.waveDamage * (1 - d / radius)), p);
     const away = new T.Vector3(me.x - p.x, 0, me.z - p.z).normalize();
     giantKnock.copy(away).multiplyScalar(16 * (1 - (d / radius) * 0.5));
     vy = 6;
@@ -6097,7 +6366,7 @@ function updateBomber(b, dt) {
   if (B.fuse > 0) {
     B.fuse -= dt;
     B.beep -= dt;
-    if (B.beep <= 0) (B.beep = 0.12), sound(1400, 0.05, "square", 0.03);
+    if (B.beep <= 0) (B.beep = 0.12), cue("fuse", b.group.position);
     if (B.fuse <= 0) {
       // went off by itself: no kill credit, no weapon drop
       b.hp = 0;
@@ -6111,7 +6380,7 @@ function updateBomber(b, dt) {
   }
   if (distance < BOMBER.trigger && Math.abs(delta.y) < 1.6) {
     B.fuse = BOMBER.fuse;
-    sound(900, 0.12, "square", 0.04);
+    cue("fuseArm", b.group.position);
     return;
   }
   b.pathTime = (b.pathTime || 0) - dt;
@@ -6146,7 +6415,7 @@ function bomberBlast(b) {
   const R = BOMBER.radius,
     pd = player.group.position.distanceTo(b.group.position);
   blastWalls(at, R, 100);
-  if (pd < R) damagePlayer(Math.round(BOMBER.damage * (1 - (0.6 * pd) / R)));
+  if (pd < R) damagePlayer(Math.round(BOMBER.damage * (1 - (0.6 * pd) / R)), b.group.position);
   for (const o of bots) {
     if (o.dead || o === b) continue;
     const d = o.group.position.distanceTo(b.group.position);
@@ -6187,7 +6456,7 @@ function areaBlast(at, { radius = 3.5, toPlayer = 30, toBots = 60, walls = 60, c
   flashes.flash(at.clone().add(new T.Vector3(0, 0.8, 0)), color, 420, 13, 0.4);
   shake = Math.max(shake, 0.2 * Math.max(0.3, 1 - player.group.position.distanceTo(at) / 30));
   const pd = player.group.position.distanceTo(at);
-  if (pd < radius && toPlayer) damagePlayer(Math.round(toPlayer * (1 - (0.55 * pd) / radius)));
+  if (pd < radius && toPlayer) damagePlayer(Math.round(toPlayer * (1 - (0.55 * pd) / radius)), at);
   for (const b of bots) {
     if (b.dead) continue;
     const d = b.group.position.distanceTo(at);
@@ -6265,7 +6534,7 @@ function updateMines(dt) {
     const near = (q) => Math.hypot(q.x - at.x, q.z - at.z) < MINE.trigger && Math.abs(q.y - at.y) < 1.4;
     if (near(player.group.position) || bots.some((b) => !b.dead && !b.flight && near(b.group.position))) {
       m.fuse = MINE.fuse;
-      sound(1500, 0.08, "square", 0.04);
+      cue("mineArm", at);
     }
   }
 }
@@ -6324,7 +6593,7 @@ function updatePressure(dt) {
   shell.visible = false;
   scene.add(ring, fill, shell);
   strikes.push({ at, ring, fill, shell, time: PRESSURE.warn });
-  sound(420, 0.25, "sine", 0.03);
+  cue("whistle", at);
 }
 // ── wave tasks ──
 const WAVE_TASKS = { 2: "capture", 3: "cores", 4: "capture" },
@@ -6398,6 +6667,8 @@ function startTask() {
     message("ЗАДАЧА: СОБЕРИ " + spots.length + " ЯДРА", 3);
   }
   task.idle = 0;
+  task.tick = 0;
+  cue("task");
 }
 const taskDone = () => !task || task.done;
 function taskHint() {
@@ -6419,7 +6690,7 @@ function finishTask(text) {
   task.done = true;
   for (const b of task.beacons) scene.remove(b.group);
   message(text, 2.6);
-  sound(990, 0.18, "triangle", 0.05);
+  cue("captured");
   updateHUD();
 }
 let taskHudTimer = 0;
@@ -6434,6 +6705,8 @@ function updateTask(dt) {
   if (task.type === "capture") {
     const inside = Math.hypot(me.x - task.at.x, me.z - task.at.z) < TASK.captureRadius && Math.abs(me.y - task.at.y) < 2.5;
     task.progress = Math.max(0, Math.min(1, task.progress + (inside ? dt / TASK.captureTime : -dt / 30)));
+    // capture ticks, higher as the point fills
+    if (inside && (task.tick -= dt) <= 0) (task.tick = 0.5), cue("capture", null, { rate: 0.8 + task.progress * 0.9 });
     task.beacons[0].ring.material.color.copy(HDR(inside ? 0x7dffbd : 0x39e6ff, 2.5));
     if (task.progress >= 1) {
       hp = Math.min(playerMaxHp, hp + 30);
@@ -6445,7 +6718,7 @@ function updateTask(dt) {
       if (!c.taken && Math.hypot(me.x - c.at.x, me.z - c.at.z) < 2 && Math.abs(me.y - c.at.y) < 2.5) {
         c.taken = true;
         scene.remove(c.beacon.group);
-        sound(1200, 0.12, "triangle", 0.05);
+        cue("core", c.at);
         impact(c.at.clone().add(new T.Vector3(0, 1.2, 0)), 0xffd45a, 0.8);
         if (task.cores.every((q) => q.taken)) {
           dashCharges = Math.min(DASH_CHARGES_MAX, dashCharges + 2);
@@ -6480,7 +6753,7 @@ function spawnExtraBomber() {
 // snipers map: two bombers every ~20 s (15 s on hard) while any sniper is alive
 let sniperBomberTimer = 12;
 function updateSniperPressure(dt) {
-  if (!sniperMode() || !active || !wave) return;
+  if (!sniperMode() || !active || !wave || netGuest()) return;
   if (!bots.some((b) => !b.dead && b.sniper)) return;
   sniperBomberTimer -= dt;
   if (sniperBomberTimer > 0) return;
@@ -6490,8 +6763,97 @@ function updateSniperPressure(dt) {
   spawnExtraBomber();
   message("ПОДРЫВНИКИ!", 1.4);
 }
+// ── pad trajectory: a flowing dotted arc and a landing ring for the pad you are about to step on ──
+// Same launch as tryJumpPad (targeted pads fly at their target, the others follow the way you move).
+const PAD_PREVIEW = { range: 7.5, dots: 34, step: 0.035 };
+let padPreview = null;
+function makePadPreview() {
+  const mat = (c, o) => new T.MeshBasicMaterial({ color: HDR(c, 3), transparent: true, opacity: o, depthWrite: false, side: T.DoubleSide }),
+    dots = new T.InstancedMesh(sharedSphere(0.14, 6, 4), mat(0x9bffff, 0.9), PAD_PREVIEW.dots),
+    ring = new T.Mesh(new T.RingGeometry(1.25, 1.75, 40), mat(0x9bffff, 0.85));
+  dots.frustumCulled = false;
+  dots.count = 0;
+  ring.rotation.x = -Math.PI / 2;
+  ring.visible = false;
+  scene.add(dots, ring);
+  return { dots, ring, m: new T.Matrix4(), pts: [] };
+}
+function hidePadPreview() {
+  if (padPreview) (padPreview.dots.count = 0), (padPreview.ring.visible = false);
+}
+function updatePadPreview() {
+  if (!active || !player || !grounded || jumpFlight || padCooldown > 0 || cardsOpen) return hidePadPreview();
+  const me = player.group.position;
+  let pad = null,
+    best = PAD_PREVIEW.range;
+  for (const q of jumpPads) {
+    if (q.disabled || Math.abs(me.y - q.top) > 1.5) continue;
+    const d = Math.hypot(q.x - me.x, q.z - me.z);
+    if (d < best) (best = d), (pad = q);
+  }
+  if (!pad) return hidePadPreview();
+  padPreview ||= makePadPreview();
+  let mx, mz;
+  if (pad.target) (mx = pad.target.x - pad.x), (mz = pad.target.z - pad.z);
+  else if (player.padMotion && Math.hypot(player.padMotion.x, player.padMotion.z) > 1) (mx = player.padMotion.x), (mz = player.padMotion.z);
+  else (mx = pad.x - me.x), (mz = pad.z - me.z);
+  const imp = padImpulse(pad, { x: mx, z: mz, y: 0 }),
+    pts = padPreview.pts;
+  pts.length = 0;
+  let x = pad.x,
+    z = pad.z,
+    y = pad.top + 0.15,
+    v = imp.vertical,
+    landed = false;
+  const dt = PAD_PREVIEW.step;
+  pts.push(x, y, z);
+  for (let t = 0; t < 6; t += dt) {
+    const oldY = y;
+    x += imp.x * dt;
+    z += imp.z * dt;
+    v -= 17 * dt;
+    y += v * dt;
+    if (v < 0) {
+      const floor = actorFloor(x, z, oldY + 0.001);
+      if (y <= floor) {
+        y = floor;
+        landed = true;
+      }
+    }
+    pts.push(x, y, z);
+    if (landed) break;
+  }
+  const n = pts.length / 3,
+    D = PAD_PREVIEW.dots,
+    phase = (performance.now() * 0.0006) % 1,
+    near = Math.max(0.25, 1 - best / PAD_PREVIEW.range);
+  for (let k = 0; k < D; k++) {
+    const f = ((k + phase) / D) * (n - 1),
+      i = Math.min(n - 2, Math.floor(f)),
+      u = f - i,
+      px = pts[i * 3] + (pts[i * 3 + 3] - pts[i * 3]) * u,
+      py = pts[i * 3 + 1] + (pts[i * 3 + 4] - pts[i * 3 + 1]) * u,
+      pz = pts[i * 3 + 2] + (pts[i * 3 + 5] - pts[i * 3 + 2]) * u,
+      sc = 0.7 + 0.5 * Math.sin((k / D) * Math.PI);
+    padPreview.m.makeScale(sc, sc, sc).setPosition(px, py, pz);
+    padPreview.dots.setMatrixAt(k, padPreview.m);
+  }
+  padPreview.dots.count = D;
+  padPreview.dots.instanceMatrix.needsUpdate = true;
+  padPreview.dots.material.opacity = 0.9 * near;
+  // landing ring: red over the stake ditch, cyan on solid ground
+  const ring = padPreview.ring,
+    danger = landed && generatedPlan?.moat && y < -1.5 && !(generatedPlan.rescue || []).some((r) => Math.abs(x - r.x) < 2.4 && Math.abs(z - r.z) < 2.4 && y > -3.7);
+  ring.visible = landed;
+  ring.position.set(x, y + 0.08, z);
+  ring.scale.setScalar(1 + 0.12 * Math.sin(performance.now() * 0.008));
+  ring.material.color.copy(HDR(danger ? 0xff3a3a : 0x9bffff, 3));
+  padPreview.dots.material.color.copy(HDR(danger ? 0xff7a6a : 0x9bffff, 3));
+  ring.material.opacity = 0.85 * near;
+}
 function updateLevelSystems(dt) {
   trackPlayerVelocity(dt);
+  updatePadPreview();
   updateMines(dt);
   updatePressure(dt);
   updateTask(dt);
@@ -6806,6 +7168,265 @@ function updateBots(dt) {
     }
   }
 }
+
+// ═══ v186: CO-OP, 2–4 players against the bots — stage 1 ═══════════════════════════════════════════════════
+// ?room=CODE       — host: the one who opened the room runs the whole world (waves, bots, tasks).
+// ?room=CODE&join=1 — guest: builds the same arena from the seed in the link, runs no bots of its own and draws
+//                    the host's bots from snapshots (12/s, smoothed); its hits on them go to the host.
+// Everyone sends their own player 15/s and sees the others with a name tag. Transport: net.js (Trystero P2P on
+// Pages, ?net=local = BroadcastChannel between tabs).
+// Stage 1 limits: bots chase and shoot only the host; bot shots, mines, tasks, walls and cards are not shared.
+
+function coopInviteLink() {
+  const url = arenaLink();
+  url.searchParams.set("room", COOP.room);
+  url.searchParams.set("join", "1");
+  return url.href;
+}
+function coopStatusText() {
+  if (!COOP.room) return "";
+  const n = COOP.mates.size + 1;
+  if (!COOP.net) return "КОМНАТА " + COOP.room + " · ПОДКЛЮЧЕНИЕ…";
+  if (netGuest()) return "КОМНАТА " + COOP.room + " · ГОСТЬ · " + (COOP.hostSeen ? "ХОСТ НА СВЯЗИ · ИГРОКОВ " + n : "ИЩЕМ ХОСТА…");
+  return "КОМНАТА " + COOP.room + " · ХОСТ · ИГРОКОВ " + n + (n < 2 ? " · ЖДЁМ ДРУЗЕЙ" : "");
+}
+function coopUpdateStatus() {
+  if (typeof document === "undefined") return;
+  const t = coopStatusText();
+  if ($("coopstatus")) $("coopstatus").textContent = t;
+  if ($("coophud")) {
+    $("coophud").textContent = COOP.room ? "КООП · " + (COOP.mates.size + 1) + " ИГР." + (netGuest() && !COOP.hostSeen ? " · ХОСТА НЕТ" : "") : "";
+    $("coophud").hidden = !COOP.room;
+  }
+}
+// a name tag over a mate: canvas sprite with the name and a health strip
+function mateLabel(m) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 64;
+  const tex = new T.CanvasTexture(canvas);
+  tex.colorSpace = T.SRGBColorSpace;
+  const sprite = new T.Sprite(new T.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  sprite.scale.set(2.2, 0.55, 1);
+  sprite.position.y = 2.45;
+  sprite.renderOrder = 10;
+  m.c.group.add(sprite);
+  m.label = { canvas, tex, sprite, drawn: "" };
+}
+function drawMateLabel(m) {
+  const key = m.name + "|" + m.hp;
+  if (!m.label || m.label.drawn === key) return;
+  m.label.drawn = key;
+  const g = m.label.canvas.getContext("2d");
+  g.clearRect(0, 0, 256, 64);
+  g.font = "bold 26px Arial";
+  g.textAlign = "center";
+  g.lineWidth = 5;
+  g.strokeStyle = "#0b0f18";
+  g.strokeText(m.name, 128, 28);
+  g.fillStyle = m.host ? "#f6b73d" : "#7de4ff";
+  g.fillText(m.name, 128, 28);
+  g.fillStyle = "#0b0f18cc";
+  g.fillRect(48, 40, 160, 12);
+  g.fillStyle = m.hp > 35 ? "#6dff9e" : "#ff4a4a";
+  g.fillRect(50, 42, 156 * Math.max(0, Math.min(1, m.hp / 100)), 8);
+  m.label.tex.needsUpdate = true;
+}
+function addMate(id, d = {}) {
+  if (COOP.mates.has(id) || !player) return COOP.mates.get(id);
+  const c = character(people.includes(d.k) ? d.k : people[1], player.group.position.x, player.group.position.z, false, d.w ?? 0),
+    m = { c, target: new T.Vector3(), ry: 0, anim: "idle", hp: 100, host: !!d.host, name: d.host ? "ХОСТ" : "ИГРОК " + id.slice(0, 3).toUpperCase(), fresh: true };
+  c.group.visible = false;
+  COOP.mates.set(id, m);
+  mateLabel(m);
+  if (d.host) COOP.hostSeen = true;
+  message((d.host ? "ХОСТ" : "ИГРОК") + " В КОМНАТЕ", 1.8);
+  coopUpdateStatus();
+  return m;
+}
+function dropMate(id) {
+  const m = COOP.mates.get(id);
+  if (!m) return;
+  scene.remove(m.c.group);
+  m.c.mixer.stopAllAction();
+  COOP.mates.delete(id);
+  if (m.host) {
+    COOP.hostSeen = false;
+    message("ХОСТ ВЫШЕЛ ИЗ ИГРЫ", 3);
+  } else message("ИГРОК ВЫШЕЛ", 1.8);
+  coopUpdateStatus();
+}
+function applyMate(id, d) {
+  const m = COOP.mates.get(id) || addMate(id, d);
+  if (!m) return;
+  if (d.host && !m.host) (m.host = true), (m.name = "ХОСТ"), (COOP.hostSeen = true);
+  m.target.set(d.x, d.y, d.z);
+  if (m.fresh) m.c.group.position.copy(m.target), (m.fresh = false);
+  m.ry = d.r;
+  m.anim = d.a || "idle";
+  m.hp = Math.round(d.h ?? 100);
+  m.c.group.visible = !d.dead;
+  if (d.w !== undefined && d.w !== m.c.weaponIndex && weapons[d.w]) attachGun(m.c, d.w);
+}
+function updateMates(dt) {
+  const k = 1 - Math.exp(-12 * dt);
+  for (const m of COOP.mates.values()) {
+    const g = m.c.group;
+    g.position.lerp(m.target, k);
+    const dr = Math.atan2(Math.sin(m.ry - g.rotation.y), Math.cos(m.ry - g.rotation.y));
+    g.rotation.y += dr * k;
+    animate(m.c, m.anim);
+    m.c.mixer.update(dt);
+    drawMateLabel(m);
+  }
+}
+// ── host side ──
+function botSnapshot() {
+  const list = [];
+  for (const b of bots) {
+    if (b.dead || !b.group) continue;
+    b.netId ||= COOP.nextId++;
+    const p = b.group.position;
+    list.push({ i: b.netId, k: b.key, w: b.weaponIndex, x: r2(p.x), y: r2(p.y), z: r2(p.z), r: r2(b.group.rotation.y), h: Math.round(b.hp), m: Math.round(b.maxHp || b.hp), a: b.anim || "idle", s: r2(b.group.scale.x), e: b.elite ? 1 : 0 });
+  }
+  return list;
+}
+function applyRemoteHit(d) {
+  const b = bots.find((x) => x.netId === d.i && !x.dead);
+  if (!b || !(d.d > 0)) return;
+  b.hp -= d.d;
+  b.flash = 0.14;
+  b.alert = Math.max(b.alert || 0, 2);
+  if (b.giant) giantHit(b, "body", d.d);
+  if (b.hp <= 0) kill(b, "remote");
+  updateHUD();
+}
+// ── guest side ──
+function coopReportHit(b) {
+  if (!netGuest() || !COOP.net) return;
+  const d = Math.round((b.hpSent - Math.max(b.hp, -9999)) * 10) / 10;
+  if (d > 0) COOP.net.send("hit", { i: b.netId, d });
+  b.hpSent = b.hp;
+}
+function applySnapshot(list) {
+  if (!player || !Array.isArray(list)) return;
+  COOP.hostSeen = true;
+  const seen = new Set();
+  for (const e of list) {
+    seen.add(e.i);
+    if (COOP.killed.has(e.i)) continue;
+    let b = COOP.remote.get(e.i);
+    if (!b) {
+      b = character(people.includes(e.k) ? e.k : people[0], e.x, e.z, true, weapons[e.w] ? e.w : 0);
+      b.remote = true;
+      b.netId = e.i;
+      b.group.position.set(e.x, e.y, e.z);
+      b.netTarget = new T.Vector3(e.x, e.y, e.z);
+      b.maxHp = e.m;
+      b.hp = b.hpSent = e.h;
+      b.group.scale.setScalar(e.s || 1);
+      b.elite = !!e.e;
+      COOP.remote.set(e.i, b);
+      bots.push(b);
+    }
+    if (b.dead) continue;
+    b.netTarget.set(e.x, e.y, e.z);
+    b.netRy = e.r;
+    b.netAnim = e.a;
+    b.maxHp = e.m;
+    const hp = Math.min(b.hp, e.h);
+    b.hp = b.hpSent = hp;
+    if (e.w !== b.weaponIndex && weapons[e.w]) attachGun(b, e.w);
+  }
+  // gone on the host: killed there (by the host or another guest)
+  for (const [id, b] of COOP.remote)
+    if (!seen.has(id)) {
+      COOP.remote.delete(id);
+      if (!b.dead) {
+        b.dead = true;
+        scene.remove(b.group);
+        b.mixer.stopAllAction();
+        deathBurst(b);
+      }
+    }
+  updateHUD();
+}
+function coopResetGuest() {
+  COOP.remote.clear();
+  COOP.killed.clear();
+  if (COOP.lastMeta) setTimeout(() => applyMeta(COOP.lastMeta), 0);
+}
+function applyMeta(d) {
+  if (typeof d?.wave !== "number") return;
+  COOP.lastMeta = d;
+  if (d.wave !== wave && d.wave > 0) message("ВОЛНА " + d.wave, 2.2);
+  wave = d.wave;
+  waveGroup = d.g || 0;
+  if (d.W) WAVE_COUNT = d.W;
+  updateHUD();
+}
+function updateRemoteBots(dt) {
+  const k = 1 - Math.exp(-10 * dt);
+  for (const b of COOP.remote.values()) {
+    if (b.dead) continue;
+    if (b.hp < b.hpSent) coopReportHit(b);
+    b.group.position.lerp(b.netTarget, k);
+    const dr = Math.atan2(Math.sin((b.netRy ?? 0) - b.group.rotation.y), Math.cos((b.netRy ?? 0) - b.group.rotation.y));
+    b.group.rotation.y += dr * k;
+    animate(b, b.netAnim || "idle");
+    b.mixer.update(dt);
+    b.flash = Math.max(0, b.flash - dt);
+    b.bar.material.color.set(b.flash > 0 ? 0xffffff : b.elite ? 0xffb548 : weapons[b.weaponIndex].color);
+    b.bar.quaternion.copy(camera.quaternion);
+    b.bar.scale.x = Math.max(0.01, b.hp / (b.maxHp || 1));
+  }
+}
+// ── every frame ──
+function coopTick(dt) {
+  if (!COOP.room) return;
+  updateMates(dt);
+  const n = COOP.net;
+  if (!n || !player) return;
+  COOP.sendTimer -= dt;
+  if (COOP.sendTimer <= 0) {
+    COOP.sendTimer = 1 / 15;
+    const p = player.group.position;
+    n.send("p", { x: r2(p.x), y: r2(p.y), z: r2(p.z), r: r2(player.group.rotation.y), a: player.anim || "idle", w: gunIndex, h: Math.round((hp / playerMaxHp) * 100), k: COOP.key, host: netHost(), dead: !started || hp <= 0 });
+  }
+  if (!netHost()) return;
+  COOP.snapTimer -= dt;
+  if (COOP.snapTimer <= 0) (COOP.snapTimer = 1 / 12), n.send("b", botSnapshot());
+  COOP.metaTimer -= dt;
+  if (COOP.metaTimer <= 0) (COOP.metaTimer = 0.5), n.send("m", { wave, g: waveGroup, W: WAVE_COUNT });
+}
+async function coopConnect() {
+  if (arenaParameters?.has("hudtest") && typeof window !== "undefined") window.__coop = { COOP, bots: () => bots, hit: (b, d) => ((b.hp -= d), coopReportHit(b), d) }; // TEST hook
+  if (!COOP.room || COOP.net) return;
+  coopUpdateStatus();
+  let n;
+  try {
+    n = await connectRoom(COOP.room, COOP.transport);
+  } catch (e) {
+    console.warn("coop", e);
+    if ($("coopstatus")) $("coopstatus").textContent = "КОМНАТА " + COOP.room + " · СЕТЬ НЕДОСТУПНА";
+    return;
+  }
+  COOP.net = n;
+  const hello = () => ({ k: COOP.key, w: gunIndex, host: netHost() });
+  n.onJoin((id) => n.send("hi", hello(), id));
+  n.onLeave((id) => dropMate(id));
+  n.on("hi", (d, from) => addMate(from, d));
+  n.on("p", (d, from) => applyMate(from, d));
+  if (netGuest()) {
+    n.on("b", applySnapshot);
+    n.on("m", applyMeta);
+    n.on("end", (d) => {
+      if (started && !ended) finish(!!d?.win);
+    });
+  } else n.on("hit", applyRemoteHit);
+  n.send("hi", hello());
+  coopUpdateStatus();
+}
 function update(dt) {
   if (!player) return;
   if (navigationDirty) {
@@ -6824,6 +7445,7 @@ function update(dt) {
     }
   }
   time += dt;
+  coopTick(dt);
   for (const pad of padVisuals) {
     pad.arrow.position.y = 1 + Math.sin(time * 3) * 0.15;
     pad.arrow.rotation.y = time;
@@ -6958,12 +7580,13 @@ function update(dt) {
     if (mouseDown || touchFiring) shoot();
     updateSlowmo(dt);
     updateCombo(dt);
-    updateBots(dt * worldScale());
+    if (netGuest()) updateRemoteBots(dt);
+    else updateBots(dt * worldScale());
     updateProjectiles(dt);
     updatePickup();
     updateMedkits();
     if (active && wave) runStats.time += dt;
-    if (active && wave && waveGroup < WAVE_GROUPS[wave - 1].length) {
+    if (active && wave && !netGuest() && waveGroup < WAVE_GROUPS[wave - 1].length) {
       groupTimer -= dt * worldScale();
       if (groupTimer <= 0 || bots.filter((b) => !b.dead).length <= 1) spawnGroup();
     }
@@ -6976,7 +7599,7 @@ function update(dt) {
       hintTimer -= dt;
       if (hintTimer <= 0) (hintTimer = 0.25), updateHUD();
     }
-    if (active && wave && waveGroup >= WAVE_GROUPS[wave - 1].length && !bots.some((b) => !b.dead) && wave === GIANT.wave && !giantSpawned && !sniperMode() && taskDone()) {
+    if (active && wave && !netGuest() && waveGroup >= WAVE_GROUPS[wave - 1].length && !bots.some((b) => !b.dead) && wave === GIANT.wave && !giantSpawned && !sniperMode() && taskDone()) {
       giantSpawned = true;
       spawnGiant();
     }
@@ -6985,7 +7608,7 @@ function update(dt) {
       giantKnock.multiplyScalar(Math.exp(-4 * dt));
     }
     updateBossBar();
-    if (active && wave && waveGroup >= WAVE_GROUPS[wave - 1].length && !bots.some((b) => !b.dead) && taskDone()) {
+    if (active && wave && !netGuest() && waveGroup >= WAVE_GROUPS[wave - 1].length && !bots.some((b) => !b.dead) && taskDone()) {
       if (!waveDelay) {
         waveDelay = 3;
         message(wave < WAVE_COUNT ? "ВОЛНА ПРОЙДЕНА · ПОДБЕРИ ОРУЖИЕ" : "АРЕНА ОЧИЩЕНА", 3);
@@ -7032,7 +7655,13 @@ function update(dt) {
   updateOcclusion();
   hitTime = Math.max(0, hitTime - dt);
   damageTime = Math.max(0, damageTime - dt);
-  $("hitmarker").style.opacity = hitTime > 0 ? "1" : "0";
+  killMarkTime = Math.max(0, killMarkTime - dt);
+  const hm = $("hitmarker"),
+    killMark = killMarkTime > 0;
+  hm.style.opacity = hitTime > 0 || killMark ? "1" : "0";
+  hm.classList?.toggle?.("kill", killMark);
+  hm.style.setProperty?.("--hm", (killMark ? 1 + killMarkTime * 1.4 : 1 + hitTime * 1.6).toFixed(3));
+  updateHurtMarks(dt);
   $("hitmarker").style.left = $("crosshair").style.left;
   $("hitmarker").style.top = $("crosshair").style.top;
   // hit vignette: full in the isometric view, barely visible (and softer) in the rear view
@@ -7155,7 +7784,8 @@ Promise.all([
 ])
   .then(() => {
     buildArena();
-    player = character(people[0], 0, 18);
+    player = character(COOP.key, 0, 18);
+    coopConnect();
     if (startWeapon()) {
       gunIndex = startWeapon();
       attachGun(player, gunIndex);

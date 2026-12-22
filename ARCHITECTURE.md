@@ -443,3 +443,51 @@ path search runs backwards; kept through local refreshes via `node.extra`) — b
 grid in the ditch carry a yellow pad back to the nearest island; standing on them is safe (`plan.rescue`).
 Zones carry `y`: courtyard template walls are raised to the island top. Start position uses terrain height.
 Test hook: PADFLIGHTS simulates every targeted pad flight (lands within 7 m of the target).
+
+### v184 — combat feedback
+- **Hit / kill marker** — `markHit()` (all player hits) flashes 4 ticks at the crosshair with a synth tick
+  (throttled to one per 55 ms); `kill()` turns them red and bigger (`killMarkTime`) with a two-note ding.
+  CSS var `--hm` scales the marker.
+- **Damage direction** — `damagePlayer(amount, from)`; every source passes where the damage came from
+  (shooter, rocket/laser origin, blast centre, bomber, giant wave). `hurtFrom` keeps up to 6 red arcs on a ring
+  around the screen centre (`#hurtmarks`), merged within ~20°, 1.4 s life; `updateHurtMarks` turns the world
+  direction into a screen angle using the camera's look on the ground (works in both views). The ditch has no
+  source and shows no arc.
+- **Synth cues** — `sfx.tone(name, {position, volume, rate})` in engine/audio.js builds short cues from
+  oscillators and filtered noise (`TONES`), placed in the world like the samples. game.js calls them through
+  `cue(name, position)`: bomber arm/fuse beeps, mine arm, mortar whistle, wall crack/crumble (throttled),
+  task start horn, capture ticks (pitch rises with progress), core pickup, task done arpeggio, darkness/light.
+- **Pad trajectory** — `updatePadPreview()`: within 7.5 m of a pad (grounded, same level) a flowing dotted arc
+  (InstancedMesh, 34 dots) and a landing ring show the exact flight `tryJumpPad` would give (targeted pads →
+  target, others → current movement). The ring turns red when the landing is in the stake ditch.
+- `?hudtest` (TEST, remove before release) also puts the player behind a targeted pad and fires fake hits
+  every 0.7 s for screenshots.
+
+### v185 — results, records, arena link
+- Results screen: 6 stats (kills, gun accuracy = (hits − dash/blade hits) / shots, best combo, wave, damage
+  taken, time), a score line and the cards taken this run (legendaries in gold).
+- `runScore(win)` = kills·100 + cleared waves·500 + win 2000 + best combo·50 − damage taken.
+- Records in localStorage `blaster-records`, key `<arena type>:<difficulty>` → {score, kills, combo, runs,
+  wins, bestTime, seed}. The screen shows «НОВЫЙ РЕКОРД!», «ПЕРВЫЙ РЕКОРД» or the record to beat.
+- `arenaLink()` = current URL with `seed` and `type` (no autostart/hudtest). On load the address bar is
+  rewritten (replaceState) to include the seed, so it always reproduces the arena. Buttons: «ЕЩЁ РАЗ ЭТА
+  АРЕНА» (same seed, autostart) and «ССЫЛКА НА АРЕНУ» (clipboard, textarea fallback). Hidden for custom maps.
+- `?hudtest=end` (TEST, remove before release) ends a made-up run at once to preview the screen.
+
+### v186 — co-op, stage 1 (2–4 players vs bots)
+- `dist/net.js`: `connectRoom(room, transport)` → `{selfId, send(type, data, to?), on(type, cb), onJoin, onLeave,
+  peers(), leave(), stats}`. Transport `p2p` = Trystero 0.21.8 (Nostr signalling, WebRTC data channels; vendored
+  as `dist/vendor/trystero.js`, loaded lazily); `local` (`?net=local`) = BroadcastChannel between tabs (tests).
+  Works on GitHub Pages; the claude.ai artifact has no network, so there the room never connects.
+- URL: `?room=CODE` = host, `?room=CODE&join=1` = guest; the invitation is `arenaLink()` + room + join, so the
+  guest builds the same arena from the seed. Menu: «КООП · ПОЗВАТЬ ДРУЗЕЙ» (creates a room, reloads as host),
+  status line, «СКОПИРОВАТЬ ПРИГЛАШЕНИЕ». HUD: `#coophud`.
+- Messages: `hi` (model, weapon, host flag), `p` own player 15/s, host → `b` bot snapshots 12/s
+  ({i, k, w, x, y, z, r, h, m, a, s, e}), `m` wave meta 2/s, `end` {win}; guest → `hit` {i, d}.
+- Host runs the world; `applyRemoteHit` applies a guest's damage, kill cause `remote` (no host stats).
+- Guest: no traps, waves, tasks, sky drops, sniper bombers; `updateRemoteBots` smooths snapshot bots (kept in
+  `bots`, flagged `remote`, so the guest's own shots hit them); damage is reported as hp deltas
+  (`hpSent`), local kills remembered in `COOP.killed`. `coopResetGuest()` on start (bots array is cleared).
+- Mates: a character per peer (model from `hi`/`p`), name tag sprite with a health strip, smoothed.
+- Stage 1 limits: bots target only the host; bot shots/effects, mines, walls, tasks, cards, darkness are not
+  shared yet. TEST hook `window.__coop` with `?hudtest`.
