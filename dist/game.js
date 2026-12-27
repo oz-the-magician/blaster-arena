@@ -38,6 +38,7 @@ import { GLTFLoader } from "./vendor/GLTFLoader.js";
 import { clone } from "./vendor/SkeletonUtils.js";
 import { connectRoom, newRoomCode } from "./net.js";
 import { createGuard } from "./engine/guard.js";
+import { createFrameWatch } from "./engine/frame-watch.js";
 import { GAME_VERSION } from "./version.js";
 const arenaParameters = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
 // ?map=custom: the arena comes from a loaded map JSON (stored in localStorage by «Загрузить карту»)
@@ -74,19 +75,23 @@ const renderer = new T.WebGLRenderer({ canvas, antialias: true });
 // phones: fewer pixels (dpr up to 3 on phones), the biggest single saving on mobile GPUs
 const MOBILE = isTouchDevice();
 // Phones use an adaptive render resolution: start sharp (up to 2× or the screen's own density) and step
-// down by 0.25 when frames get slow, back up when there is headroom (see adaptResolution); desktop 1.6.
-const MOBILE_MAX_RATIO = Math.min(devicePixelRatio, 2),
-  MOBILE_MIN_RATIO = Math.min(devicePixelRatio, 1.25);
-renderer.setPixelRatio(MOBILE ? MOBILE_MAX_RATIO : Math.min(devicePixelRatio, 1.6));
+// down by 0.25 when frames get slow, back up when there is headroom (see adaptResolution).
+// Computers do the same from 1.6 down to about 65 % of that.
+const MAX_RATIO = Math.min(devicePixelRatio, MOBILE ? 2 : 1.6),
+  MIN_RATIO = MOBILE ? Math.min(devicePixelRatio, 1.25) : Math.min(MAX_RATIO, Math.max(0.8, MAX_RATIO * 0.65));
+renderer.setPixelRatio(MAX_RATIO);
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFShadowMap;
 renderer.toneMapping = T.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
 const scene = new T.Scene();
-let savedQuality = MOBILE ? "medium" : "high"; // phones default to bloom without ambient occlusion
+let savedQuality = MOBILE ? "medium" : "high", // phones default to bloom without ambient occlusion
+  qualityChosen = false; // picked with the button: the game never changes it by itself
 try {
-  savedQuality = localStorage.getItem("blaster-quality") || savedQuality;
+  qualityChosen = !!localStorage.getItem("blaster-quality");
+  // "blaster-quality-auto": the game itself found this computer too slow for the default
+  savedQuality = localStorage.getItem("blaster-quality") || localStorage.getItem("blaster-quality-auto") || savedQuality;
 } catch {}
 const post = createPost(renderer, innerWidth, innerHeight, scene, savedQuality);
 if (MOBILE) post?.setSharpen?.(Math.min(0.6, Math.max(0.15, (devicePixelRatio - renderer.getPixelRatio()) * 0.35)));
@@ -5456,6 +5461,7 @@ function showQuality() {
 qualityButton.onclick = () => {
   if (!post) return;
   post.quality = QUALITIES[(QUALITIES.indexOf(post.quality) + 1) % QUALITIES.length];
+  qualityChosen = true;
   try {
     localStorage.setItem("blaster-quality", post.quality);
   } catch {}
@@ -7744,36 +7750,34 @@ function update(dt) {
     if (noticeTime <= 0) $("notice").textContent = "";
   }
 }
-// adaptive resolution (phones): average frame time over ~1.5 s windows
-let frameTimeSum = 0,
-  frameCount = 0,
-  lastResolutionChange = 0;
+// adaptive resolution: average frame time over ~1.5 s windows (engine/frame-watch.js)
+const frameWatch = createFrameWatch(
+  MOBILE ? { min: MIN_RATIO, max: MAX_RATIO, slow: 1 / 45 } : { min: MIN_RATIO, max: MAX_RATIO, slow: 1 / 52, backoff: 4 },
+);
 function adaptResolution(dt) {
-  if (!MOBILE || !post) return;
-  frameTimeSum += dt;
-  frameCount++;
-  if (frameTimeSum < 1.5) return;
-  const avg = frameTimeSum / frameCount,
-    now = performance.now() / 1000,
-    ratio = renderer.getPixelRatio();
-  frameTimeSum = frameCount = 0;
-  let next = ratio;
-  if (avg > 1 / 45 && ratio > MOBILE_MIN_RATIO) next = Math.max(MOBILE_MIN_RATIO, ratio - 0.25);
-  else if (avg < 1 / 57 && ratio < MOBILE_MAX_RATIO && now - lastResolutionChange > 5) next = Math.min(MOBILE_MAX_RATIO, ratio + 0.25);
-  if (next !== ratio) {
-    lastResolutionChange = now;
-    renderer.setPixelRatio(next);
-    renderer.setSize(innerWidth, innerHeight);
-    post.setSize(innerWidth, innerHeight);
+  if (!post) return;
+  // computers: one long hitch (loading, another tab) must not count as a slow computer
+  const advice = frameWatch.frame(Math.min(dt, MOBILE ? 0.25 : 0.05), performance.now() / 1000, renderer.getPixelRatio(), !MOBILE && !qualityChosen && post.quality === "high");
+  if (!advice) return;
+  if (advice.simplify) {
+    post.quality = "medium";
+    try {
+      localStorage.setItem("blaster-quality-auto", "medium");
+    } catch {}
+    return showQuality();
   }
+  renderer.setPixelRatio(advice.ratio);
+  renderer.setSize(innerWidth, innerHeight);
+  post.setSize(innerWidth, innerHeight);
   // sharpen more when the picture is rendered at a lower resolution than the screen
-  post.setSharpen?.(Math.min(0.6, Math.max(0.15, (devicePixelRatio - next) * 0.35)));
+  if (MOBILE) post.setSharpen?.(Math.min(0.6, Math.max(0.15, (devicePixelRatio - advice.ratio) * 0.35)));
+  else post.setSharpen?.(Math.min(0.3, (MAX_RATIO - advice.ratio) * 0.45));
 }
 function frame() {
   requestAnimationFrame(frame);
   touch?.show(active && !ended && !menuOpen);
   const frameDt = clock.getDelta();
-  if (active) adaptResolution(Math.min(frameDt, 0.25));
+  if (active) adaptResolution(frameDt);
   step(Math.min(frameDt, 0.05));
   try {
     if (!post || !guard.run("post effects", () => post.render(scene, camera))) renderer.render(scene, camera);
