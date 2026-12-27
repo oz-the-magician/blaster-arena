@@ -457,9 +457,7 @@ Test hook: PADFLIGHTS simulates every targeted pad flight (lands within 7 m of t
   oscillators and filtered noise (`TONES`), placed in the world like the samples. game.js calls them through
   `cue(name, position)`: bomber arm/fuse beeps, mine arm, mortar whistle, wall crack/crumble (throttled),
   task start horn, capture ticks (pitch rises with progress), core pickup, task done arpeggio, darkness/light.
-- **Pad trajectory** — `updatePadPreview()`: within 7.5 m of a pad (grounded, same level) a flowing dotted arc
-  (InstancedMesh, 34 dots) and a landing ring show the exact flight `tryJumpPad` would give (targeted pads →
-  target, others → current movement). The ring turns red when the landing is in the stake ditch.
+- **Pad trajectory** — removed in v187 on request (the dotted arc and landing ring near jump pads).
 - `?hudtest` (TEST, remove before release) also puts the player behind a targeted pad and fires fake hits
   every 0.7 s for screenshots.
 
