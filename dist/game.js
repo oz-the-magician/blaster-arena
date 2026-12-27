@@ -37,6 +37,8 @@ import * as T from "three";
 import { GLTFLoader } from "./vendor/GLTFLoader.js";
 import { clone } from "./vendor/SkeletonUtils.js";
 import { connectRoom, newRoomCode } from "./net.js";
+import { createGuard } from "./engine/guard.js";
+import { GAME_VERSION } from "./version.js";
 const arenaParameters = typeof location !== "undefined" ? new URLSearchParams(location.search) : null;
 // ?map=custom: the arena comes from a loaded map JSON (stored in localStorage by «Загрузить карту»)
 let customMapError = null;
@@ -176,6 +178,9 @@ const spawnPoints = generatedPlan
       [4, -20],
     ];
 const people = ["male", "female"].flatMap((g) => "abcdef".split("").map((l) => "character-" + g + "-" + l));
+const guard = createGuard(); // one broken system must not freeze the frame (engine/guard.js)
+// co-op: the pause menu is open while the world keeps running (solo: the pause stops the world, active = false)
+let menuOpen = false;
 // co-op state (see the CO-OP block further down)
 const COOP = {
   room: arenaParameters?.get("room") || null,
@@ -190,6 +195,8 @@ const COOP = {
   snapTimer: 0,
   metaTimer: 0,
   hostSeen: false,
+  print: null, // what this arena measures, compared with the other players (coopCheck)
+  problems: new Map(), // peerId → why playing together will not work
   key: people[0],
 };
 const netGuest = () => !!(COOP.room && COOP.guest);
@@ -3134,7 +3141,7 @@ function updatePickup() {
   }
 }
 function damagePlayer(amount, from = null) {
-  if (immortal || !active || spawnShield > 0) return;
+  if (immortal || !active || menuOpen || spawnShield > 0) return;
   if (from) hurtFrom(from, amount);
   runStats.damage += Math.min(amount, hp);
   if (runStats.streak >= COMBO_MIN) comboBreak();
@@ -3407,11 +3414,12 @@ function sphereContact(origin, dir, maxDistance, center, radius) {
   const d = origin.distanceTo(point);
   return d <= maxDistance ? d : null;
 }
+let projectileNow = null; // the shot being computed: dropped if it fails
 function updateProjectiles(dt) {
   updateLegends(dt);
   scene.updateMatrixWorld(true);
   for (let i = projectiles.length - 1; i >= 0; i--) {
-    const p = projectiles[i],
+    const p = (projectileNow = projectiles[i]),
       origin = p.group.position.clone(),
       step = Math.min(p.speed * dt * (p.enemy ? worldScale() : 1), p.remaining);
     if (p.rocket) steerRocket(p, step);
@@ -4615,7 +4623,7 @@ function spawnGroup() {
   updateHUD();
 }
 function finish(win) {
-  active = false;
+  active = menuOpen = false;
   sfx.setMusic(musicEnabled, 0.3, arenaTrack);
   ended = true;
   mouseDown = false;
@@ -4969,6 +4977,7 @@ function start() {
     giantSpawned = false;
     giantKnock.set(0, 0, 0);
     resetRunStats();
+    guard.reset();
     hideCombo();
     WAVE_COUNT = sniperMode() ? 1 : WAVE_GROUPS.length;
     buildTowers();
@@ -5007,6 +5016,7 @@ function start() {
     setTimeout(hudTest, 50);
   }
   active = true;
+  menuOpen = false;
   mouseDown = false;
   $("overlay").style.display = "none";
   $("overlay").classList?.remove?.("paused");
@@ -5021,8 +5031,11 @@ function start() {
   updateHUD();
 }
 function pause() {
-  if (!started || ended || cardsOpen) return;
-  active = false;
+  if (!started || ended || cardsOpen || menuOpen) return;
+  // co-op: others are still playing, so only the menu opens; you cannot be hurt while it is open
+  const together = !!(COOP.room && COOP.net);
+  if (together) menuOpen = true;
+  else active = false;
   sfx.setMusic(musicEnabled, 0.3, arenaTrack); // quieter under the pause menu
   mouseDown = false;
   hadMouseLock = false;
@@ -5032,7 +5045,9 @@ function pause() {
   $("pickup").hidden = true;
   $("overlay").style.display = "flex";
   $("overlay").classList?.add?.("paused");
-  $("menutext").innerHTML = "Пауза. Арена ждёт.<br>Продолжи бой, когда будешь готов.";
+  $("menutext").innerHTML = together
+    ? "Бой продолжается.<br>Пока меню открыто, тебя не ранят."
+    : "Пауза. Арена ждёт.<br>Продолжи бой, когда будешь готов.";
   $("start").textContent = "ПРОДОЛЖИТЬ БОЙ";
 }
 $("results-close").onclick = closeResults;
@@ -5448,6 +5463,7 @@ qualityButton.onclick = () => {
 showQuality();
 document.addEventListener("keydown", (e) => {
   if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+  if (menuOpen) return;
   keys[e.code] = true;
   if (e.repeat) return;
   if (e.code === "KeyE") pickup();
@@ -5505,7 +5521,7 @@ document.addEventListener("mousemove", (e) => {
   pointer.set((e.clientX / innerWidth) * 2 - 1, 1 - (e.clientY / innerHeight) * 2);
   pointerKnown = true;
   if (viewMode === "rear") {
-    if (!active) return;
+    if (!active || menuOpen) return;
     if (document.pointerLockElement === canvas) {
       viewYaw -= e.movementX * 0.003;
       viewPitch = T.MathUtils.clamp(viewPitch - e.movementY * 0.002, -0.8, 0.55);
@@ -5523,6 +5539,7 @@ document.addEventListener("mousemove", (e) => {
 });
 canvas.addEventListener("mousedown", (e) => {
   if (TOUCH) return; // emulated mouse after a tap: firing on touch is the fire button only
+  if (menuOpen) return;
   if (active && e.button === 0) mouseDown = true;
   if (e.button === 2) dash();
 });
@@ -6670,7 +6687,7 @@ function startTask() {
   task.tick = 0;
   cue("task");
 }
-const taskDone = () => !task || task.done;
+const taskDone = () => !task || task.done || guard.isOff("task");
 function taskHint() {
   if (!task || task.done) return "";
   const target = task.type === "capture" ? task.at : task.cores.filter((c) => !c.taken).sort((a, b) => a.at.distanceTo(player.group.position) - b.at.distanceTo(player.group.position))[0]?.at;
@@ -6852,12 +6869,12 @@ function updatePadPreview() {
   ring.material.opacity = 0.85 * near;
 }
 function updateLevelSystems(dt) {
-  trackPlayerVelocity(dt);
-  updatePadPreview();
-  updateMines(dt);
-  updatePressure(dt);
-  updateTask(dt);
-  updateSniperPressure(dt);
+  guard.run("velocity", () => trackPlayerVelocity(dt));
+  guard.run("pad preview", updatePadPreview);
+  guard.run("mines", () => updateMines(dt));
+  guard.run("mortars", () => updatePressure(dt));
+  guard.run("task", () => updateTask(dt), () => task && !task.done && finishTask("ЗАДАЧА ВЫПОЛНЕНА"));
+  guard.run("sniper pressure", () => updateSniperPressure(dt));
 }
 const SHIELD = { fromWave: 2, maxAlive: 2, pace: 0.75, frontCos: 0.5 };
 function giveShield(b) {
@@ -6954,8 +6971,17 @@ function dashGhost(b) {
 }
 const BOT_SPACE = 2.6, // metres a bot tries to keep from others
   BOT_BODY = 1.0; // closer than this they are pushed apart
-function updateBots(dt) {
-  for (const b of bots) {
+// every bot on its own: a bot that keeps failing is taken out (it must not hold up the wave), the rest fight on
+function updateAllBots(dt) {
+  for (const b of bots.slice())
+    if (!b.dead)
+      guard.item("bot", b, () => updateBots(dt, [b]), () => {
+        b.dead = true;
+        scene.remove(b.group);
+      }) || (shooter = null);
+}
+function updateBots(dt, list = bots) {
+  for (const b of list) {
     if (b.dead) continue;
     if (b.giant) {
       updateGiant(b, dt);
@@ -7175,6 +7201,8 @@ function updateBots(dt) {
 //                    the host's bots from snapshots (12/s, smoothed); its hits on them go to the host.
 // Everyone sends their own player 15/s and sees the others with a name tag. Transport: net.js (Trystero P2P on
 // Pages, ?net=local = BroadcastChannel between tabs).
+// v187: the pause of one player does not stop the others (menuOpen), a hidden tab keeps the world running
+// (keepRunningHidden), greetings carry the version and the arena (coopCheck).
 // Stage 1 limits: bots chase and shoot only the host; bot shots, mines, tasks, walls and cards are not shared.
 
 function coopInviteLink() {
@@ -7187,15 +7215,54 @@ function coopStatusText() {
   if (!COOP.room) return "";
   const n = COOP.mates.size + 1;
   if (!COOP.net) return "КОМНАТА " + COOP.room + " · ПОДКЛЮЧЕНИЕ…";
+  if (coopProblem()) return coopProblem();
   if (netGuest()) return "КОМНАТА " + COOP.room + " · ГОСТЬ · " + (COOP.hostSeen ? "ХОСТ НА СВЯЗИ · ИГРОКОВ " + n : "ИЩЕМ ХОСТА…");
   return "КОМНАТА " + COOP.room + " · ХОСТ · ИГРОКОВ " + n + (n < 2 ? " · ЖДЁМ ДРУЗЕЙ" : "");
+}
+const coopProblem = () => [...COOP.problems.values()][0] || "";
+// The arena in a few numbers. Browsers may differ in the last digits, so they are compared with a tolerance.
+function arenaPrint() {
+  const sum = (f) => obstacles.reduce((a, b) => a + Math.abs(f(b)), 0);
+  return [obstacles.length, jumpPads.length, sum((b) => b.min.x), sum((b) => b.min.z), sum((b) => b.max.y)].map((v) => Math.round(v * 10) / 10);
+}
+// Everyone greets with the game version and the arena: different ones cannot play together (walls would not match)
+function coopCheck(id, d) {
+  let problem = "";
+  if (d.v !== GAME_VERSION)
+    problem = (d.v || 0) < GAME_VERSION ? "У ДРУГА СТАРАЯ ВЕРСИЯ ИГРЫ · ПУСТЬ ОБНОВИТ СТРАНИЦУ" : "СТАРАЯ ВЕРСИЯ ИГРЫ · ОБНОВИ СТРАНИЦУ";
+  else if (!Array.isArray(d.arena) || d.arena.length !== COOP.print.length || d.arena.some((v, i) => Math.abs(v - COOP.print[i]) > 2))
+    problem = "АРЕНЫ НЕ СОВПАЛИ · ОТКРОЙТЕ ПРИГЛАШЕНИЕ ЗАНОВО";
+  if (problem) COOP.problems.set(id, problem), message(problem, 6);
+  else COOP.problems.delete(id);
+  coopUpdateStatus();
+}
+// Browsers stop drawing a hidden tab. In co-op the world still has to run for the others: while the tab is hidden
+// a timer does the steps without drawing. The timer lives in a worker (page timers of hidden tabs are throttled);
+// where workers are not allowed the page timer catches up with bigger portions.
+function keepRunningHidden() {
+  let last = 0;
+  const tick = () => {
+    if (!document.hidden || !COOP.net || !started || ended) return void (last = 0);
+    const now = performance.now(),
+      passed = last ? Math.min(1.5, (now - last) / 1000) : 0.05;
+    last = now;
+    for (let t = passed; t > 0.001; t -= 0.05) step(Math.min(0.05, t));
+  };
+  try {
+    const url = URL.createObjectURL(new Blob(["setInterval(() => postMessage(0), 50)"], { type: "text/javascript" })),
+      worker = new Worker(url);
+    worker.onmessage = tick;
+    worker.onerror = () => setInterval(tick, 50);
+  } catch {
+    setInterval(tick, 50);
+  }
 }
 function coopUpdateStatus() {
   if (typeof document === "undefined") return;
   const t = coopStatusText();
   if ($("coopstatus")) $("coopstatus").textContent = t;
   if ($("coophud")) {
-    $("coophud").textContent = COOP.room ? "КООП · " + (COOP.mates.size + 1) + " ИГР." + (netGuest() && !COOP.hostSeen ? " · ХОСТА НЕТ" : "") : "";
+    $("coophud").textContent = coopProblem() ? coopProblem() : COOP.room ? "КООП · " + (COOP.mates.size + 1) + " ИГР." + (netGuest() && !COOP.hostSeen ? " · ХОСТА НЕТ" : "") : "";
     $("coophud").hidden = !COOP.room;
   }
 }
@@ -7412,10 +7479,10 @@ async function coopConnect() {
     return;
   }
   COOP.net = n;
-  const hello = () => ({ k: COOP.key, w: gunIndex, host: netHost() });
+  const hello = () => ({ k: COOP.key, w: gunIndex, host: netHost(), v: GAME_VERSION, arena: COOP.print });
   n.onJoin((id) => n.send("hi", hello(), id));
-  n.onLeave((id) => dropMate(id));
-  n.on("hi", (d, from) => addMate(from, d));
+  n.onLeave((id) => (COOP.problems.delete(id), dropMate(id)));
+  n.on("hi", (d, from) => (addMate(from, d), coopCheck(from, d)));
   n.on("p", (d, from) => applyMate(from, d));
   if (netGuest()) {
     n.on("b", applySnapshot);
@@ -7425,6 +7492,7 @@ async function coopConnect() {
     });
   } else n.on("hit", applyRemoteHit);
   n.send("hi", hello());
+  keepRunningHidden();
   coopUpdateStatus();
 }
 function update(dt) {
@@ -7445,7 +7513,7 @@ function update(dt) {
     }
   }
   time += dt;
-  coopTick(dt);
+  guard.run("co-op", () => coopTick(dt));
   for (const pad of padVisuals) {
     pad.arrow.position.y = 1 + Math.sin(time * 3) * 0.15;
     pad.arrow.rotation.y = time;
@@ -7463,12 +7531,12 @@ function update(dt) {
       viewYaw -= edge * 1.8 * dt;
     }
     dashCooldown = Math.max(0, dashCooldown - dt);
-    updatePowerDash();
-    updateSpawnShield(dt);
-    updateOrbs(dt);
-    updateSpeedEffect(dt);
+    guard.run("power dash", updatePowerDash);
+    guard.run("spawn shield", () => updateSpawnShield(dt), () => (spawnShield = 0));
+    guard.run("orbs", () => updateOrbs(dt));
+    guard.run("speed effect", () => updateSpeedEffect(dt));
     dashTime = Math.max(0, dashTime - dt);
-    updateDashWidget();
+    guard.run("dash widget", updateDashWidget);
     $("dash").textContent =
       dashCharges > 0
         ? "ПКМ · МОЩНЫЙ РЫВОК ×" + dashCharges
@@ -7578,23 +7646,25 @@ function update(dt) {
     updateAim();
     scene.updateMatrixWorld(true);
     if (mouseDown || touchFiring) shoot();
-    updateSlowmo(dt);
-    updateCombo(dt);
-    if (netGuest()) updateRemoteBots(dt);
-    else updateBots(dt * worldScale());
-    updateProjectiles(dt);
-    updatePickup();
-    updateMedkits();
+    guard.run("slowmo", () => updateSlowmo(dt), () => (slowmo = 0));
+    guard.run("combo", () => updateCombo(dt));
+    if (netGuest()) guard.run("remote bots", () => updateRemoteBots(dt));
+    else updateAllBots(dt * worldScale());
+    projectileNow = null;
+    if (!guard.run("projectiles", () => updateProjectiles(dt)) && projectiles.includes(projectileNow))
+      removeProjectile(projectiles.indexOf(projectileNow)); // the shot that failed
+    guard.run("pickup", updatePickup);
+    guard.run("medkits", updateMedkits);
     if (active && wave) runStats.time += dt;
     if (active && wave && !netGuest() && waveGroup < WAVE_GROUPS[wave - 1].length) {
       groupTimer -= dt * worldScale();
       if (groupTimer <= 0 || bots.filter((b) => !b.dead).length <= 1) spawnGroup();
     }
-    updateSkyDrops(dt * worldScale());
-    updateDarkness(dt);
-    updateWalls(dt);
+    guard.run("sky drops", () => updateSkyDrops(dt * worldScale()));
+    guard.run("darkness", () => updateDarkness(dt));
+    guard.run("walls", () => updateWalls(dt));
     updateLevelSystems(dt);
-    updateTowers(dt);
+    guard.run("towers", () => updateTowers(dt));
     if (active && lastEnemies()) {
       hintTimer -= dt;
       if (hintTimer <= 0) (hintTimer = 0.25), updateHUD();
@@ -7607,7 +7677,7 @@ function update(dt) {
       move(player, giantKnock.x * dt, giantKnock.z * dt);
       giantKnock.multiplyScalar(Math.exp(-4 * dt));
     }
-    updateBossBar();
+    guard.run("boss bar", updateBossBar);
     if (active && wave && !netGuest() && waveGroup >= WAVE_GROUPS[wave - 1].length && !bots.some((b) => !b.dead) && taskDone()) {
       if (!waveDelay) {
         waveDelay = 3;
@@ -7652,7 +7722,7 @@ function update(dt) {
       effects.splice(i, 1);
     }
   }
-  updateOcclusion();
+  guard.run("occlusion", updateOcclusion);
   hitTime = Math.max(0, hitTime - dt);
   damageTime = Math.max(0, damageTime - dt);
   killMarkTime = Math.max(0, killMarkTime - dt);
@@ -7661,7 +7731,7 @@ function update(dt) {
   hm.style.opacity = hitTime > 0 || killMark ? "1" : "0";
   hm.classList?.toggle?.("kill", killMark);
   hm.style.setProperty?.("--hm", (killMark ? 1 + killMarkTime * 1.4 : 1 + hitTime * 1.6).toFixed(3));
-  updateHurtMarks(dt);
+  guard.run("hurt marks", () => updateHurtMarks(dt));
   $("hitmarker").style.left = $("crosshair").style.left;
   $("hitmarker").style.top = $("crosshair").style.top;
   // hit vignette: full in the isometric view, barely visible (and softer) in the rear view
@@ -7699,11 +7769,37 @@ function adaptResolution(dt) {
 }
 function frame() {
   requestAnimationFrame(frame);
-  touch?.show(active && !ended);
+  touch?.show(active && !ended && !menuOpen);
   const frameDt = clock.getDelta();
   if (active) adaptResolution(Math.min(frameDt, 0.25));
-  update(Math.min(frameDt, 0.05));
-  post ? post.render(scene, camera) : renderer.render(scene, camera);
+  step(Math.min(frameDt, 0.05));
+  try {
+    if (!post || !guard.run("post effects", () => post.render(scene, camera))) renderer.render(scene, camera);
+  } catch (e) {
+    guard.report("picture", e);
+  }
+}
+// the core of the frame (player, camera, waves): it cannot be switched off, so a failure that stays for
+// 1.5 s ends the fight with an explanation instead of a frozen picture
+let coreFails = 0;
+function step(dt) {
+  try {
+    update(dt);
+    coreFails = 0;
+  } catch (e) {
+    guard.report("core", e);
+    if (++coreFails === 90) gameBroken();
+  }
+}
+function gameBroken() {
+  active = menuOpen = mouseDown = false;
+  document.exitPointerLock?.();
+  pendingArenaUrl = arenaLink();
+  $("pickup").hidden = true;
+  $("overlay").style.display = "flex";
+  $("overlay").classList?.add?.("paused");
+  $("menutext").innerHTML = "Игра споткнулась об ошибку.<br>Загрузи эту же арену заново.";
+  $("start").textContent = "ЗАГРУЗИТЬ ЗАНОВО";
 }
 frame();
 const graveFiles = [
@@ -7785,6 +7881,7 @@ Promise.all([
   .then(() => {
     buildArena();
     player = character(COOP.key, 0, 18);
+    COOP.print = arenaPrint();
     coopConnect();
     if (startWeapon()) {
       gunIndex = startWeapon();
@@ -7850,6 +7947,8 @@ Promise.all([
           dashCooldown,
           immortal,
           projectiles: projectiles.length,
+          menuOpen,
+          errors: guard.log.map((l) => ({ ...l })),
           explosives: explosives.filter((c) => !c.dead).length,
         };
       },

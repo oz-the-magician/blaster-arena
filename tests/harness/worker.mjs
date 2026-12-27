@@ -74,6 +74,26 @@ const commands = {
   key: (code, down) => fire(down ? "keydown" : "keyup", { code }),
   mouse: (type, e) => fire(type, e),
   blur: () => fire("blur", {}),
+  // the tab goes to the background: the browser stops asking for frames (the test stops calling frames())
+  hide(hidden) {
+    document.hidden = hidden;
+    document.visibilityState = hidden ? "hidden" : "visible";
+    fire("visibilitychange", {});
+  },
+  // breaks something on purpose, from the outside
+  sabotage(what) {
+    const bang = () => { throw new Error("sabotage: " + what); };
+    if (what === "bot") {
+      const me = arena().state.position;
+      const bot = globalThis.__lastScene.children.find((c) => {
+        let skinned = false;
+        c.traverse((o) => (skinned ||= !!o.isSkinnedMesh));
+        return skinned && Math.hypot(c.position.x - me[0], c.position.z - me[2]) > 1;
+      });
+      bot.position.clone = bang;
+    } else Object.defineProperty(document.getElementById(what), "textContent", { get: () => "", set: bang });
+  },
+  text: (id) => elements[id]?.textContent || elements[id]?.innerHTML || "",
   state() {
     const s = JSON.parse(JSON.stringify(arena().state));
     return { ...s, assigned: location.assigned, status: elements.coopstatus?.textContent, loading: elements.loading?.textContent };

@@ -25,6 +25,6 @@ export async function launch(params = {}, random = 1) {
       worker.postMessage({ id, name, args });
     });
   const api = { close: () => worker.terminate() };
-  for (const n of ["start", "click", "frames", "key", "mouse", "blur", "state", "look", "world", "errors"]) api[n] = call(n);
+  for (const n of ["start", "click", "frames", "key", "mouse", "blur", "hide", "sabotage", "text", "state", "look", "world", "errors"]) api[n] = call(n);
   return api;
 }
