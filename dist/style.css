@@ -373,8 +373,8 @@ body.touch #bossbar b{font-size:14px}
 #slowmo{position:fixed;inset:0;pointer-events:none;opacity:0;z-index:5;background:radial-gradient(ellipse at center,rgba(70,150,255,.10) 30%,rgba(20,60,160,.45) 100%);mix-blend-mode:screen;transition:opacity .15s}
 
 /* combo counter */
-#combo{position:fixed;top:36%;left:32px;z-index:30;text-align:left;pointer-events:none;transition:opacity .3s,transform .3s}
-#combo.hidden{opacity:0;transform:translateY(-6px)}
+#combo{position:fixed;top:36%;left:32px;z-index:30;text-align:left;pointer-events:none;transition:opacity .15s,transform .15s}
+#combo.hidden{opacity:0;transform:translateY(-6px);transition-duration:.6s}
 #combo b{display:block;font-family:Arial Black,Arial,sans-serif;font-style:italic;font-weight:950;font-size:46px;line-height:1;color:#fff;text-shadow:3px 4px 0 #09090f;transform:skew(-5deg)}
 #combo small{display:block;font-size:11px;letter-spacing:3px;color:#f6b73d;font-weight:bold;margin-top:2px}
 #combo.hot b{color:#ff36b5;text-shadow:0 0 18px #ff009c88,3px 4px 0 #09090f}
@@ -442,7 +442,7 @@ body.touch #combo small{font-size:8px}
 @media (max-height:500px){.diff-card{width:130px}.diff-card b{font-size:10px}.diff-card small{font-size:7px}}
 .diff-card small{bottom:12%;font-size:10px;color:#e6ecf5;text-shadow:0 1px 2px #000}
 #splash small{font-size:14px}
-/* v2 fixes: logo fits the column, pause text left, no focus box on cards, combo blink, plain slow-mo overlay */
+/* v2 fixes: logo fits the column, pause text left, no focus box on cards, plain slow-mo overlay */
 #menu{max-width:600px;padding-right:24px}
 #menu h1{font-size:clamp(46px,5.6vw,90px)!important;white-space:nowrap}
 #menu #menutext{text-align:left;margin-left:0;max-width:520px}
@@ -450,8 +450,6 @@ body.touch #combo small{font-size:8px}
 .diff-card:focus,.diff-card:focus-visible,.upcard:focus,.upcard:focus-visible{outline:none}
 .diff-card b{font-size:12px;letter-spacing:-.04em;left:4%;right:4%}
 .diff-card small{font-size:9px;left:4%;right:4%}
-#combo.fading{animation:combo-blink .3s steps(2) infinite}
-@keyframes combo-blink{50%{opacity:.15}}
 #slowmo{background:radial-gradient(ellipse at center,transparent 45%,rgba(0,0,0,.45) 100%);mix-blend-mode:normal}
 .diff-card small{bottom:13.5%}
 /* v3: the whole menu lives in a left column 4/12 of the screen wide; every block fills the column */

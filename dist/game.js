@@ -3905,11 +3905,9 @@ let comboTimer = 0;
 function updateCombo(dt) {
   if (comboTimer <= 0) return;
   comboTimer -= dt;
-  const el = typeof document !== "undefined" && $("combo");
-  if (el?.classList?.toggle) el.classList.toggle("fading", comboTimer < 1.5);
   if (comboTimer <= 0) {
     runStats.streak = 0; // the combo ends; the best one is kept for the rank
-    if (el?.classList?.add) el.classList.add("hidden");
+    hideCombo(); // burns steadily until now, then fades out once (style.css)
   }
 }
 function showCombo() {
@@ -3918,6 +3916,7 @@ function showCombo() {
   if (!el?.classList?.add || !el.querySelector) return;
   const n = runStats.streak;
   if (n < COMBO_MIN) return;
+  clearTimeout(comboBreak.t); // a new combo right after a broken one must not be hidden by it
   el.querySelector("b").textContent = "×" + n;
   el.querySelector("small").textContent = n >= 10 ? "НЕУДЕРЖИМ" : n >= 6 ? "В УДАРЕ" : "КОМБО";
   el.classList.remove("hidden", "broken", "pop");
@@ -3927,6 +3926,7 @@ function showCombo() {
   if (n === 5 || n === 10 || n === 15) sound(880 + n * 20, 0.12, "triangle", 0.04);
 }
 function comboBreak() {
+  comboTimer = 0;
   const el = typeof document !== "undefined" && $("combo");
   if (!el?.classList?.add || !el.querySelector) return;
   el.querySelector("small").textContent = "СЕРИЯ ПРЕРВАНА";
@@ -3935,6 +3935,8 @@ function comboBreak() {
   comboBreak.t = setTimeout(() => el.classList.add("hidden"), 900);
 }
 function hideCombo() {
+  comboTimer = 0;
+  clearTimeout(comboBreak.t);
   const el = typeof document !== "undefined" && $("combo");
   if (el?.classList?.add) el.classList.add("hidden");
 }
